@@ -66,23 +66,39 @@ enum Main {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    let model = Model()
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.running else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = L("変換中です。中止して終了しますか?", "A conversion is in progress. Cancel it and quit?")
+        alert.informativeText = L("書きかけのファイルは消します。", "The unfinished file will be deleted.")
+        alert.addButton(withTitle: L("変換を続ける", "Keep Converting"))
+        alert.addButton(withTitle: L("中止して終了", "Cancel and Quit"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            model.showWindow?()
+            return .terminateCancel
+        }
+        model.stopAndWait()
+        return .terminateNow
+    }
 }
 
 struct UnBinApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = Model()
 
     var body: some Scene {
         Window("UnBin", id: "main") {
-            ContentView(model: model)
+            ContentView(model: delegate.model)
                 .frame(minWidth: 620, minHeight: 500)
-                .onOpenURL { model.open($0) }
+                .onOpenURL { delegate.model.open($0) }
         }
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button(L("cue を開く…", "Open cue…")) { model.chooseCue() }
+                Button(L("cue を開く…", "Open cue…")) { delegate.model.chooseCue() }
                     .keyboardShortcut("o")
             }
         }
@@ -215,6 +231,8 @@ final class Model: ObservableObject {
     @Published var finished: [URL] = []
     private var cancel = CancelFlag()
     private var inspection = CancelFlag()
+    private let work = DispatchGroup()
+    var showWindow: (() -> Void)?
 
     var hasData: Bool { sheet?.tracks.contains { !$0.isAudio } ?? false }
     var hasAudio: Bool { sheet?.tracks.contains { $0.isAudio } ?? false }
@@ -323,7 +341,7 @@ final class Model: ObservableObject {
         finished = []
         progress = 0
         message = ""
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async(group: work) {
             var result: Result<[Int: TrackReport], Error> = .success([:])
             do {
                 result = .success(try Converter.run(jobs, cancel: flag) { value, name in
@@ -356,6 +374,11 @@ final class Model: ObservableObject {
     }
 
     func stop() { cancel.cancel() }
+
+    func stopAndWait() {
+        cancel.cancel()
+        work.wait()
+    }
 
     func doneMessage(_ count: Int) -> String {
         var text = L("\(count) 個のファイルを書き出しました", "Wrote \(count) file(s)")
@@ -401,6 +424,7 @@ struct TrackIcon: View {
 struct ContentView: View {
     @ObservedObject var model: Model
     @State private var targeted = false
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -412,6 +436,7 @@ struct ContentView: View {
             footer
         }
         .padding(20)
+        .onAppear { model.showWindow = { openWindow(id: "main") } }
         .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
             guard let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in

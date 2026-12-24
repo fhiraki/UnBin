@@ -2,10 +2,12 @@ import hashlib
 import os
 import re
 import resource
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 SYNC = b"\x00" + b"\xff" * 10 + b"\x00"
 
@@ -475,6 +477,45 @@ def main():
         peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         check("memory does not grow with the image (peak %d MB)" % (peak // 1000000), r.returncode == 0
               and os.path.getsize(os.path.join(d, "out", "l.iso")) == 60000 * 2048 and peak < 100000000)
+
+        d = os.path.join(root, "part")
+        os.makedirs(os.path.join(d, "out"))
+        data = payload(90, 60)
+        write(os.path.join(d, "p.iso.part"), raw(data, 1))
+        write(os.path.join(d, "out", "p.iso.part"), b"other")
+        write(os.path.join(d, "p.cue"), 'FILE "p.iso.part" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n')
+        r = run(os.path.join(d, "p.cue"), os.path.join(d, "out"))
+        check("an existing .part is left alone", r.returncode == 0 and read(os.path.join(d, "out", "p.iso")) == data
+              and read(os.path.join(d, "out", "p.iso.part")) == b"other"
+              and sorted(os.listdir(os.path.join(d, "out"))) == ["p.iso", "p.iso.part"])
+        r = run(os.path.join(d, "p.cue"), d)
+        check("an input named .part is left alone", r.returncode == 0 and read(os.path.join(d, "p.iso")) == data
+              and read(os.path.join(d, "p.iso.part")) == raw(data, 1))
+        os.makedirs(os.path.join(d, "busy", "p.iso"))
+        write(os.path.join(d, "busy", "p.iso.part"), b"other")
+        r = run(os.path.join(d, "p.cue"), os.path.join(d, "busy"), "--force")
+        check("a failure removes only its own .part", r.returncode == 1
+              and read(os.path.join(d, "busy", "p.iso.part")) == b"other"
+              and sorted(os.listdir(os.path.join(d, "busy"))) == ["p.iso", "p.iso.part"])
+
+        def interrupt(name, sectors, number, ignored=False):
+            cue = os.path.join(d, name + ".cue")
+            out = os.path.join(d, name)
+            with open(os.path.join(d, name + ".bin"), "wb") as f:
+                f.truncate(sectors * 2352)
+            write(cue, 'FILE "%s.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n' % name)
+            p = subprocess.Popen([tool, cue, out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 preexec_fn=lambda: signal.signal(number, signal.SIG_IGN if ignored else signal.SIG_DFL))
+            while p.poll() is None and not os.path.exists(os.path.join(out, name + ".iso.part")):
+                time.sleep(0.001)
+            p.send_signal(number)
+            return p.wait(), os.listdir(out)
+
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            name = number.name.lower()
+            check("%s removes the .part" % number.name, interrupt(name, 330000, number) == (-number, []))
+        check("an ignored SIGHUP does not stop the conversion",
+              interrupt("nohup", 60000, signal.SIGHUP, True) == (0, ["nohup.iso"]))
 
     print("%d failed" % len(failures))
     return 1 if failures else 0

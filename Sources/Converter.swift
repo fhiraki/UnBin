@@ -450,8 +450,21 @@ enum Converter {
         return stat(path, &info) == 0 ? [UInt64(info.st_dev), UInt64(info.st_ino)] : nil
     }
 
-    static func partial(_ output: URL) -> URL {
-        output.deletingLastPathComponent().appendingPathComponent(output.lastPathComponent + ".part")
+    private static func createPartial(_ output: URL) throws -> (URL, FileHandle) {
+        let dir = output.deletingLastPathComponent()
+        var number = 1
+        while true {
+            let suffix = number == 1 ? ".part" : ".\(number).part"
+            let url = dir.appendingPathComponent(output.lastPathComponent + suffix)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            if fd >= 0 { return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true)) }
+            let code = errno
+            if code != EEXIST || number == 999 {
+                let reason = String(cString: strerror(code))
+                throw CueError(message: L("書き出せません: \(output.path) (\(reason))", "Cannot write: \(output.path) (\(reason))"))
+            }
+            number += 1
+        }
     }
 
     @discardableResult
@@ -462,22 +475,14 @@ enum Converter {
         var done: UInt64 = 0
         var reports: [Int: TrackReport] = [:]
         let inputs = Set(parts.map { $0.track.file.path }).compactMap(identity)
-        for job in jobs where [job.output, partial(job.output)].contains(where: { url in
-            identity(url.path).map { id in inputs.contains { $0 == id } } ?? false
-        }) {
+        for job in jobs where identity(job.output.path).map({ inputs.contains($0) }) ?? false {
             throw CueError(message: L("出力が入力のファイルと同じ名前になります。保存先を変えてください: \(job.output.lastPathComponent)",
                                       "An output would overwrite an input file. Choose another folder: \(job.output.lastPathComponent)"))
         }
         for job in jobs {
             let name = job.output.lastPathComponent
-            let temporary = partial(job.output)
+            let (temporary, output) = try createPartial(job.output)
             do {
-                let fd = open(temporary.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-                if fd < 0 {
-                    throw CueError(message: L("書き出せません: \(job.output.path) (\(String(cString: strerror(errno))))",
-                                              "Cannot write: \(job.output.path) (\(String(cString: strerror(errno))))"))
-                }
-                let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 do {
                     defer { try? output.close() }
                     for part in job.parts {
@@ -492,6 +497,7 @@ enum Converter {
                     }
                     try output.synchronize()
                 }
+                if cancel.isCancelled { throw Cancelled() }
                 if rename(temporary.path, job.output.path) != 0 {
                     throw CueError(message: L("書き出せません: \(job.output.path) (\(String(cString: strerror(errno))))",
                                               "Cannot write: \(job.output.path) (\(String(cString: strerror(errno))))"))
@@ -586,6 +592,38 @@ enum Converter {
     }
 }
 
+final class Interruption {
+    let flag = CancelFlag()
+    private let queue = DispatchQueue(label: "unbin.signal")
+    private var sources: [Int32: DispatchSourceSignal] = [:]
+    private var received: Int32?
+
+    init() {
+        for number in [SIGINT, SIGTERM, SIGHUP] {
+            var action = sigaction()
+            sigaction(number, nil, &action)
+            if unsafeBitCast(action.__sigaction_u.__sa_handler, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self) { continue }
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
+            source.setEventHandler { [weak self] in
+                self?.received = number
+                self?.flag.cancel()
+            }
+            source.resume()
+            sources[number] = source
+        }
+    }
+
+    func end() -> Int32? {
+        for (number, source) in sources {
+            source.cancel()
+            signal(number, SIG_DFL)
+        }
+        sources = [:]
+        return queue.sync { received }
+    }
+}
+
 func runCLI(_ args: [String]) -> Int32 {
     let flags = args.filter { $0.hasPrefix("--") }
     let paths = args.filter { !$0.hasPrefix("--") }
@@ -632,7 +670,16 @@ func runCLI(_ args: [String]) -> Int32 {
             print(String(format: "Track %02d %@ %llu bytes -> %@", job.track.number, kind,
                          job.track.length, job.output.lastPathComponent))
         }
-        let reports = try Converter.run(planned, cancel: CancelFlag()) { _, _ in }
+        let interruption = Interruption()
+        let result = Result { try Converter.run(planned, cancel: interruption.flag) { _, _ in } }
+        if let number = interruption.end() {
+            if case .failure(let error) = result {
+                note(error is Cancelled ? L("中止しました", "Cancelled") : error.localizedDescription)
+            }
+            raise(number)
+            return 128 + number
+        }
+        let reports = try result.get()
         for job in jobs {
             for text in Converter.warnings(job.track, reports[job.track.number], alignments[job.track.number],
                                            volumes[job.track.number]) {

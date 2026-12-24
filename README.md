@@ -41,7 +41,7 @@ open build/UnBin.app
 
 Output names come from the cue name: `<name>.iso` (`<name> (Track NN).iso` when there are several data tracks) and `<name> (Track NN).wav`.
 If a file with the same name exists, UnBin asks before overwriting. It refuses to convert when an output would be one of the input files.
-A file being written is named `.part` and gets its real name when it is complete.
+A file being written is named `.part` and gets its real name when it is complete. It is deleted if you cancel or quit partway.
 
 The same conversion is available from the command line.
 
@@ -132,7 +132,7 @@ open build/UnBin.app
 
 出力ファイル名は cue の名前から作る: `<名前>.iso` (データトラックが複数なら `<名前> (Track NN).iso`)、`<名前> (Track NN).wav`。
 同じ名前のファイルがあれば上書きの前に確かめ、出力が入力のファイルと重なる場合は変換しない。
-書いている途中のファイルは `.part` という名前で、終わると正しい名前になる。
+書いている途中のファイルは `.part` という名前で、終わると正しい名前になる。途中で中止・終了すると消える。
 
 コマンドラインでも同じ変換ができる。
 
