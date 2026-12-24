@@ -128,6 +128,12 @@ final class Player {
         if !attached {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
+            NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.current != nil, !self.engine.isRunning else { return }
+                    self.stop()
+                }
+            }
             attached = true
         }
         guard (try? engine.start()) != nil else { return }
