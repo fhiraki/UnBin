@@ -20,6 +20,7 @@ struct CueTrack: Identifiable {
     var postgap = 0
     var session = 1
     var gapBefore = 0
+    var gapOnly = false
     var flags: Set<String> = []
     var lba = 0
     var start: UInt64 = 0
@@ -61,6 +62,7 @@ struct CueSheet {
         var fileType = "BINARY"
         var session = 1
         var pendingGap = 0
+        var indexed: Set<Int> = []
 
         func frames(_ text: String) -> Int? {
             let parts = text.split(separator: ":").compactMap { Int($0) }
@@ -70,7 +72,7 @@ struct CueSheet {
 
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            let words = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             guard let command = words.first?.uppercased() else { continue }
             if command == "FILE" {
                 var name: String
@@ -92,6 +94,9 @@ struct CueSheet {
                 guard let file else {
                     throw CueError(message: L("TRACK の前に FILE がありません", "TRACK appears before any FILE"))
                 }
+                if tracks.contains(where: { $0.number == number }) {
+                    throw CueError(message: L("トラック番号が重複しています: \(number)", "Duplicate track number: \(number)"))
+                }
                 var track = CueTrack(number: number, mode: words[2].uppercased(), file: file, fileType: fileType)
                 if ![2048, 2336, 2352, 2448].contains(track.sectorSize) {
                     throw CueError(message: L("対応していないトラックの種類です: \(track.mode)", "Unsupported track type: \(track.mode)"))
@@ -100,10 +105,32 @@ struct CueSheet {
                 track.gapBefore = pendingGap
                 pendingGap = 0
                 tracks.append(track)
-            } else if command == "INDEX", words.count >= 3, let number = Int(words[1]), !tracks.isEmpty {
-                guard let value = frames(words[2]) else { continue }
-                if number == 0 { tracks[tracks.count - 1].index0 = value }
-                if number == 1 { tracks[tracks.count - 1].index1 = value }
+            } else if command == "INDEX", words.count >= 2, let number = Int(words[1]), number == 0 || number == 1,
+                      let file, var track = tracks.last {
+                guard words.count >= 3, let value = frames(words[2]), !indexed.contains(track.number),
+                      track.file != file || value >= track.index0 ?? 0 else {
+                    throw CueError(message: L("トラック \(track.number) の INDEX が正しくありません: \(line)",
+                                              "Invalid INDEX in track \(track.number): \(line)"))
+                }
+                if track.file != file {
+                    if number == 1 && track.index0 != nil {
+                        var gap = track
+                        gap.gapOnly = true
+                        gap.pregap = 0
+                        gap.postgap = 0
+                        tracks.insert(gap, at: tracks.count - 1)
+                        track.index0 = nil
+                    }
+                    track.file = file
+                    track.fileType = fileType
+                }
+                if number == 0 {
+                    track.index0 = value
+                } else {
+                    track.index1 = value
+                    indexed.insert(track.number)
+                }
+                tracks[tracks.count - 1] = track
             } else if command == "PREGAP", words.count >= 2, !tracks.isEmpty, let value = frames(words[1]) {
                 tracks[tracks.count - 1].pregap = value
             } else if command == "POSTGAP", words.count >= 2, !tracks.isEmpty, let value = frames(words[1]) {
@@ -122,8 +149,15 @@ struct CueSheet {
         if tracks.isEmpty {
             throw CueError(message: L("トラックが見つかりません", "No tracks found in the cue sheet"))
         }
+        if let track = tracks.first(where: { !indexed.contains($0.number) }) {
+            throw CueError(message: L("トラック \(track.number) に INDEX 01 がありません", "Track \(track.number) has no INDEX 01"))
+        }
         try layout(&tracks)
-        if let hidden = hiddenTrack(before: tracks[0]) { tracks.insert(hidden, at: 0) }
+        var first = tracks[0]
+        if first.gapOnly { first.start = first.end }
+        let hidden = hiddenTrack(before: first)
+        tracks.removeAll { $0.gapOnly }
+        if let hidden { tracks.insert(hidden, at: 0) }
         return CueSheet(url: url, tracks: tracks)
     }
 
@@ -193,7 +227,7 @@ struct CueSheet {
         while i < tracks.count {
             var j = i
             while j + 1 < tracks.count && tracks[j + 1].file == tracks[i].file { j += 1 }
-            let attrs = try FileManager.default.attributesOfItem(atPath: tracks[i].file.path)
+            let attrs = try FileManager.default.attributesOfItem(atPath: tracks[i].file.resolvingSymlinksInPath().path)
             let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
             var firsts: [UInt64] = []
             var previousFrame = 0
@@ -217,6 +251,15 @@ struct CueSheet {
             for k in i...j {
                 let next = k < j ? firsts[k - i + 1] : fileSize
                 tracks[k].end = min(next, fileSize)
+                let size = tracks[k].gapOnly ? 0 : UInt64(tracks[k].sectorSize)
+                if tracks[k].start + size > fileSize {
+                    throw CueError(message: L("bin ファイルが cue の示す長さより短く、トラック \(tracks[k].number) のデータがありません: \(tracks[k].file.lastPathComponent)",
+                                              "The bin file is shorter than the cue describes; track \(tracks[k].number) has no data: \(tracks[k].file.lastPathComponent)"))
+                }
+                if tracks[k].length < size {
+                    throw CueError(message: L("トラック \(tracks[k].number) の長さがありません。cue の INDEX の順序を確かめてください",
+                                              "Track \(tracks[k].number) is empty. Check the order of the INDEX entries in the cue"))
+                }
             }
             var inserted = 0
             for k in i...j {

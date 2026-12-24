@@ -383,6 +383,69 @@ def main():
             check("refuses to overwrite input under another case", r.returncode == 1 and read(os.path.join(d, "c.iso")) == data
                   and not os.path.exists(os.path.join(d, "C.iso.part")))
 
+        d = os.path.join(root, "split")
+        os.makedirs(d)
+        one = payload(80, 200)[: 2352 * 150]
+        gap = payload(81, 20)[: 2352 * 10]
+        two = payload(82, 120)[: 2352 * 90]
+        write(os.path.join(d, "1.bin"), one + gap)
+        write(os.path.join(d, "2.bin"), swap(two))
+        write(os.path.join(d, "s.cue"),
+              'FILE "1.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 %s\n'
+              'FILE "2.bin" MOTOROLA\n    INDEX 01 00:00:00\n' % msf(150))
+        r = run(os.path.join(d, "s.cue"), os.path.join(d, "out"))
+        check("INDEX 01 in the next file", r.returncode == 0
+              and sorted(os.listdir(os.path.join(d, "out"))) == ["s (Track 01).wav", "s (Track 02).wav"]
+              and read(os.path.join(d, "out", "s (Track 01).wav")) == wav(one)
+              and read(os.path.join(d, "out", "s (Track 02).wav")) == wav(two))
+        data = volume(160)
+        write(os.path.join(d, "d.bin"), raw(data, 1))
+        write(os.path.join(d, "d.cue"),
+              'FILE "1.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 MODE1/2352\n    INDEX 00 %s\n'
+              'FILE "d.bin" BINARY\n    INDEX 01 00:00:00\n' % msf(150))
+        r = run(os.path.join(d, "d.cue"), os.path.join(d, "out2"))
+        check("a split pregap counts toward the position", r.returncode == 0 and "LBA 160" in r.stderr
+              and os.path.getsize(os.path.join(d, "out2", "d.iso")) == 200 * 2048)
+        write(os.path.join(d, "h.cue"),
+              'FILE "1.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\nFILE "2.bin" MOTOROLA\n    INDEX 01 00:00:00\n')
+        r = run(os.path.join(d, "h.cue"), os.path.join(d, "out3"))
+        check("hidden track in its own file", r.returncode == 0
+              and read(os.path.join(d, "out3", "h (Track 00).wav")) == wav(one + gap)
+              and read(os.path.join(d, "out3", "h (Track 01).wav")) == wav(two))
+
+        d = os.path.join(root, "source")
+        os.makedirs(d)
+        data = payload(83, 100)
+        pcm = payload(84, 100)[: 2352 * 80]
+        write(os.path.join(d, "real.bin"), raw(data, 1) + pcm)
+        os.symlink("real.bin", os.path.join(d, "link.bin"))
+        cue = 'FILE "%s" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:01:25\n'
+        write(os.path.join(d, "link.cue"), cue % "link.bin")
+        r = run(os.path.join(d, "link.cue"), os.path.join(d, "out"))
+        check("bin behind a symbolic link", r.returncode == 0 and read(os.path.join(d, "out", "link.iso")) == data
+              and read(os.path.join(d, "out", "link (Track 02).wav")) == wav(pcm))
+        write(os.path.join(d, "tab.cue"), (cue % "real.bin").replace("  ", "\t").replace(" ", "\t"))
+        r = run(os.path.join(d, "tab.cue"), os.path.join(d, "out2"))
+        check("tabs between words", r.returncode == 0 and read(os.path.join(d, "out2", "tab.iso")) == data
+              and read(os.path.join(d, "out2", "tab (Track 02).wav")) == wav(pcm))
+
+        def refused(name, text):
+            write(os.path.join(d, "r.cue"), text)
+            out = os.path.join(d, "refused")
+            r = run(os.path.join(d, "r.cue"), out)
+            check(name, r.returncode == 1 and r.stderr.strip() != "" and not os.path.exists(out))
+
+        write(os.path.join(d, "short.bin"), raw(data, 1)[: 2352 * 50])
+        write(os.path.join(d, "zero.bin"), b"")
+        refused("bin shorter than the cue is refused", cue % "short.bin")
+        refused("empty bin is refused", 'FILE "zero.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n')
+        refused("unreadable INDEX is refused", (cue % "real.bin").replace("00:01:25", "00:01:xx"))
+        refused("INDEX without a time is refused", (cue % "real.bin").replace(" 00:01:25", ""))
+        refused("missing INDEX 01 is refused", (cue % "real.bin").replace("INDEX 01 00:01:25", "INDEX 00 00:01:25"))
+        refused("INDEX out of order is refused", (cue % "real.bin").replace("00:01:25", "00:00:00"))
+        refused("INDEX 01 before INDEX 00 is refused", (cue % "real.bin").replace("INDEX 01 00:01:25", "INDEX 00 00:02:00\n    INDEX 01 00:01:25"))
+        refused("duplicate track number is refused", (cue % "real.bin").replace("TRACK 02", "TRACK 01"))
+
         d = os.path.join(root, "bad")
         os.makedirs(d)
         write(os.path.join(d, "z.bin"), payload(70, 4))
