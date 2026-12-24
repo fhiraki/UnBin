@@ -51,11 +51,30 @@ struct CueSheet {
 
     var baseName: String { url.deletingPathExtension().lastPathComponent }
 
-    static func load(_ url: URL) throws -> CueSheet {
+    private static func lines(of url: URL) throws -> [(line: String, words: [String])] {
         let data = try Data(contentsOf: url)
         let text = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .shiftJIS)
             ?? String(decoding: data, as: UTF8.self)
+        return text.components(separatedBy: .newlines).map { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            return (line, line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init))
+        }
+    }
+
+    private static func fileName(_ line: String, _ words: [String]) -> String? {
+        let name: String
+        if let a = line.firstIndex(of: "\""), let b = line.lastIndex(of: "\""), a < b {
+            name = String(line[line.index(after: a)..<b])
+        } else if words.count >= 2 {
+            name = words[1]
+        } else {
+            return nil
+        }
+        return name.replacingOccurrences(of: "\\", with: "/")
+    }
+
+    static func load(_ url: URL) throws -> CueSheet {
         let dir = url.deletingLastPathComponent()
         var tracks: [CueTrack] = []
         var file: URL?
@@ -70,25 +89,15 @@ struct CueSheet {
             return (parts[0] * 60 + parts[1]) * 75 + parts[2]
         }
 
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        for (line, words) in try lines(of: url) {
             guard let command = words.first?.uppercased() else { continue }
             if command == "FILE" {
-                var name: String
-                if let a = line.firstIndex(of: "\""), let b = line.lastIndex(of: "\""), a < b {
-                    name = String(line[line.index(after: a)..<b])
-                } else if words.count >= 2 {
-                    name = words[1]
-                } else {
-                    continue
-                }
+                guard let name = fileName(line, words) else { continue }
                 fileType = words.count >= 3 ? words[words.count - 1].uppercased() : "BINARY"
                 if fileType != "BINARY" && fileType != "MOTOROLA" {
                     throw CueError(message: L("この形式の FILE には対応していません (BINARY のみ): \(fileType)",
                                               "Unsupported FILE type (only BINARY is supported): \(fileType)"))
                 }
-                name = name.replacingOccurrences(of: "\\", with: "/")
                 file = try resolve(name, in: dir)
             } else if command == "TRACK", words.count >= 3, let number = Int(words[1]) {
                 guard let file else {
@@ -200,15 +209,21 @@ struct CueSheet {
 
     static func find(referencing file: URL) -> URL? {
         let dir = file.deletingLastPathComponent()
-        let target = file.standardizedFileURL.path
+        guard let target = Converter.identity(file.path) else { return nil }
+        var unreadable: URL?
         let items = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
         for item in items where item.lowercased().hasSuffix(".cue") {
             let cue = dir.appendingPathComponent(item)
-            if let sheet = try? load(cue), sheet.tracks.contains(where: { $0.file.standardizedFileURL.path == target }) {
-                return cue
+            let refers = ((try? lines(of: cue)) ?? []).contains { line, words in
+                guard words.first?.uppercased() == "FILE", let name = fileName(line, words),
+                      let hit = try? resolve(name, in: dir) else { return false }
+                return Converter.identity(hit.path) == target
             }
+            if !refers { continue }
+            if (try? load(cue)) != nil { return cue }
+            if unreadable == nil { unreadable = cue }
         }
-        return nil
+        return unreadable
     }
 
     private static func resolve(_ name: String, in dir: URL) throws -> URL {

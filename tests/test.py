@@ -517,6 +517,32 @@ def main():
         check("an ignored SIGHUP does not stop the conversion",
               interrupt("nohup", 60000, signal.SIGHUP, True) == (0, ["nohup.iso"]))
 
+        d = os.path.join(root, "drop")
+        os.makedirs(d)
+
+        def screen(path=None):
+            png = os.path.join(d, "screen.png")
+            r = subprocess.run([tool, "--snapshot", png] + ([os.path.join(d, path)] if path else []), capture_output=True)
+            return read(png) if r.returncode == 0 else None
+
+        track = '  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n'
+        image = raw(payload(100, 60), 1)
+        for name in ("GAME.BIN", "wave.bin", "alone.bin", "real.bin"):
+            write(os.path.join(d, name), image)
+        write(os.path.join(d, "cut.bin"), image[: 2352 * 10])
+        os.symlink("real.bin", os.path.join(d, "alias.bin"))
+        write(os.path.join(d, "game.cue"), 'FILE "game.bin" BINARY\n' + track)
+        write(os.path.join(d, "alias.cue"), 'FILE "alias.bin" BINARY\n' + track)
+        write(os.path.join(d, "cut.cue"), 'FILE "cut.bin" BINARY\n' + track + '  TRACK 02 AUDIO\n    INDEX 01 00:00:30\n')
+        write(os.path.join(d, "a.cue"), 'FILE "wave.bin" WAVE\n' + track)
+        write(os.path.join(d, "b.cue"), 'FILE "wave.bin" BINARY\n' + track)
+        nothing = screen("alone.bin")
+        check("a bin without a cue is reported", nothing is not None and nothing != screen())
+        for name, bin, cue in (("another case", "GAME.BIN", "game.cue"), ("a symbolic link", "real.bin", "alias.cue"),
+                               ("an unreadable cue", "cut.bin", "cut.cue"), ("a readable cue first", "wave.bin", "b.cue")):
+            shown = screen(bin)
+            check("cue found from its bin: " + name, shown is not None and shown == screen(cue) and shown != nothing)
+
     print("%d failed" % len(failures))
     return 1 if failures else 0
 
