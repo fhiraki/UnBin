@@ -253,13 +253,17 @@ enum Converter {
         while remaining > 0 {
             if cancel.isCancelled { return nil }
             let want = Int(min(remaining, UInt64(size * chunkSectors)))
-            guard let chunk = try? handle.read(upToCount: want), chunk.count == want else { return nil }
-            chunk.withUnsafeBytes { raw in
-                let p = raw.bindMemory(to: UInt8.self).baseAddress!
-                for s in 0..<(want / size) {
-                    examine(sector: p + s * size, track: track, index: report.sectors + UInt64(s), report: &report)
+            let complete = autoreleasepool { () -> Bool in
+                guard let chunk = try? handle.read(upToCount: want), chunk.count == want else { return false }
+                chunk.withUnsafeBytes { raw in
+                    let p = raw.bindMemory(to: UInt8.self).baseAddress!
+                    for s in 0..<(want / size) {
+                        examine(sector: p + s * size, track: track, index: report.sectors + UInt64(s), report: &report)
+                    }
                 }
+                return true
             }
+            if !complete { return nil }
             report.sectors += UInt64(want / size)
             remaining -= UInt64(want)
         }
@@ -527,41 +531,43 @@ enum Converter {
         while remaining > 0 {
             if cancel.isCancelled { throw Cancelled() }
             let want = Int(min(remaining, UInt64(size * chunkSectors)))
-            guard let chunk = try input.read(upToCount: want), chunk.count == want else {
-                throw CueError(message: L("bin ファイルが途中で終わっています: \(track.file.lastPathComponent)",
-                                          "Unexpected end of bin file: \(track.file.lastPathComponent)"))
-            }
-            let count = want / size
-            var out: Data
-            if size == unit {
-                out = chunk
-            } else {
-                out = Data(count: count * unit)
-                try chunk.withUnsafeBytes { raw in
-                    let src = raw.bindMemory(to: UInt8.self).baseAddress!
-                    try out.withUnsafeMutableBytes { dstRaw in
-                        let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress!
-                        for s in 0..<count {
-                            let sector = src + s * size
-                            var offset = 0
-                            if !track.isAudio {
-                                offset = try userDataOffset(sector: sector, track: track)
-                                examine(sector: sector, track: track, index: report.sectors + UInt64(s), report: &report)
+            try autoreleasepool {
+                guard let chunk = try input.read(upToCount: want), chunk.count == want else {
+                    throw CueError(message: L("bin ファイルが途中で終わっています: \(track.file.lastPathComponent)",
+                                              "Unexpected end of bin file: \(track.file.lastPathComponent)"))
+                }
+                let count = want / size
+                var out: Data
+                if size == unit {
+                    out = chunk
+                } else {
+                    out = Data(count: count * unit)
+                    try chunk.withUnsafeBytes { raw in
+                        let src = raw.bindMemory(to: UInt8.self).baseAddress!
+                        try out.withUnsafeMutableBytes { dstRaw in
+                            let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress!
+                            for s in 0..<count {
+                                let sector = src + s * size
+                                var offset = 0
+                                if !track.isAudio {
+                                    offset = try userDataOffset(sector: sector, track: track)
+                                    examine(sector: sector, track: track, index: report.sectors + UInt64(s), report: &report)
+                                }
+                                (dst + s * unit).update(from: sector + offset, count: unit)
                             }
-                            (dst + s * unit).update(from: sector + offset, count: unit)
                         }
                     }
                 }
-            }
-            if swap {
-                out.withUnsafeMutableBytes { raw in
-                    let p = raw.bindMemory(to: UInt8.self)
-                    var i = 0
-                    while i + 1 < p.count { p.swapAt(i, i + 1); i += 2 }
+                if swap {
+                    out.withUnsafeMutableBytes { raw in
+                        let p = raw.bindMemory(to: UInt8.self)
+                        var i = 0
+                        while i + 1 < p.count { p.swapAt(i, i + 1); i += 2 }
+                    }
                 }
+                try output.write(contentsOf: out)
             }
-            try output.write(contentsOf: out)
-            report.sectors += UInt64(count)
+            report.sectors += UInt64(want / size)
             remaining -= UInt64(want)
             advance(UInt64(want))
         }

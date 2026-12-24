@@ -171,20 +171,24 @@ struct CueSheet {
         var audible = false
         while remaining > 0 && !audible {
             let want = Int(min(remaining, UInt64(size * 1024)))
-            guard let chunk = try? handle.read(upToCount: want), chunk.count == want else { return nil }
-            chunk.withUnsafeBytes { raw in
-                let p = raw.bindMemory(to: UInt8.self)
-                var sector = 0
-                while sector < want && !audible {
-                    var i = sector
-                    while i < sector + 2352 {
-                        let value = Int(Int16(bitPattern: UInt16(p[i + high]) << 8 | UInt16(p[i + 1 - high])))
-                        if abs(value) > 64 { audible = true; break }
-                        i += 2
+            let complete = autoreleasepool { () -> Bool in
+                guard let chunk = try? handle.read(upToCount: want), chunk.count == want else { return false }
+                chunk.withUnsafeBytes { raw in
+                    let p = raw.bindMemory(to: UInt8.self)
+                    var sector = 0
+                    while sector < want && !audible {
+                        var i = sector
+                        while i < sector + 2352 {
+                            let value = Int(Int16(bitPattern: UInt16(p[i + high]) << 8 | UInt16(p[i + 1 - high])))
+                            if abs(value) > 64 { audible = true; break }
+                            i += 2
+                        }
+                        sector += size
                     }
-                    sector += size
                 }
+                return true
             }
+            if !complete { return nil }
             remaining -= UInt64(want)
         }
         guard audible else { return nil }

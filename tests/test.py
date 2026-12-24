@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import resource
 import struct
 import subprocess
 import sys
@@ -464,6 +465,16 @@ def main():
         check("WAVE cue fails", run(os.path.join(d, "wave.cue"), d).returncode != 0)
         write(os.path.join(d, "empty.cue"), "REM nothing\n")
         check("empty cue fails", run(os.path.join(d, "empty.cue"), d).returncode != 0)
+
+        d = os.path.join(root, "large")
+        os.makedirs(d)
+        with open(os.path.join(d, "l.bin"), "wb") as f:
+            f.truncate(60000 * 2352)
+        write(os.path.join(d, "l.cue"), 'FILE "l.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n')
+        r = run(os.path.join(d, "l.cue"), os.path.join(d, "out"))
+        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        check("memory does not grow with the image (peak %d MB)" % (peak // 1000000), r.returncode == 0
+              and os.path.getsize(os.path.join(d, "out", "l.iso")) == 60000 * 2048 and peak < 100000000)
 
     print("%d failed" % len(failures))
     return 1 if failures else 0
